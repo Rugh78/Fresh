@@ -519,6 +519,7 @@ const firebaseConfig = {
 };
 firebase.initializeApp(firebaseConfig);
 const db = firebase.database();
+try { db.setPersistenceEnabled(true); } catch (e) { console.warn('Firebase persistence is unavailable:', e); }
 
 // --- 2. LIST TYPE CONFIG ---
 // "type" controls behavior (icon, categories, quantities, AI prompt).
