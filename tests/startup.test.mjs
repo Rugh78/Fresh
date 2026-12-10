@@ -20,6 +20,8 @@ function startup({ search = '', stored = null } = {}) {
     console: { error() {} },
     applyDark() {},
     authReady: false,
+    cachedListReady: false,
+    listId: null,
     navigator: { onLine: true },
     restoreCachedList: () => Promise.resolve(false),
     updateSyncStatus() {},
