@@ -673,7 +673,7 @@ async function flushOutbox() {
       const ref = db.ref(`lists/${op.listId}/boards/${op.boardId}/items/${op.itemId}`);
       try {
         if (op.type === 'set') await ref.set(op.item);
-        else if (op.type === 'update') await ref.update(op.patch);
+        else if (op.type === 'update') await ref.transaction(current => current ? { ...current, ...op.patch } : undefined);
         else if (op.type === 'remove') await ref.remove();
         await localStore('outbox', 'readwrite', store => store.delete(op.id));
       } catch (e) { console.warn('Offline changes are waiting to sync:', e); break; }
@@ -1136,12 +1136,12 @@ async function addItems() {
   }
 
   try {
+    const additions = {};
+    itemList.forEach(item => { additions[db.ref(`lists/${targetListId}/boards/${targetBoardId}/items`).push().key] = item; });
+    itemsByBoard[targetBoardId] = { ...(itemsByBoard[targetBoardId] || {}), ...additions };
+    if (listId === targetListId && currentBoardId === targetBoardId) { renderTabs(); renderList(); }
+    for (const [itemId, item] of Object.entries(additions)) await enqueueItemOp({ listId: targetListId, boardId: targetBoardId, type: 'set', itemId, item });
     if (listId === targetListId && currentBoardId === targetBoardId) {
-      const additions = {};
-      itemList.forEach(item => { additions[db.ref(`lists/${targetListId}/boards/${targetBoardId}/items`).push().key] = item; });
-      itemsByBoard[targetBoardId] = { ...(itemsByBoard[targetBoardId] || {}), ...additions };
-      renderTabs(); renderList();
-      for (const [itemId, item] of Object.entries(additions)) await enqueueItemOp({ listId: targetListId, boardId: targetBoardId, type: 'set', itemId, item });
       if (input.value.trim() === rawValue) input.value = '';
       input.focus();
     }
