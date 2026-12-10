@@ -1,4 +1,4 @@
-const CACHE_NAME = 'freshlist-shell-v1';
+const CACHE_NAME = 'freshlist-shell-v2';
 const APP_SHELL = [
   '/',
   '/index.html',
@@ -15,12 +15,19 @@ const FIREBASE_SCRIPTS = [
 self.addEventListener('install', event => {
   event.waitUntil((async () => {
     const cache = await caches.open(CACHE_NAME);
-    await cache.addAll(APP_SHELL);
+    // Cache each asset independently: one missing optional asset must not
+    // prevent the service worker from installing the offline app shell.
+    await Promise.all(APP_SHELL.map(async path => {
+      try {
+        const response = await fetch(path, { cache: 'reload' });
+        if (response.ok) await cache.put(path, response);
+      } catch (_) { /* Keep installing; successful assets remain cached. */ }
+    }));
     await Promise.all(FIREBASE_SCRIPTS.map(async url => {
       try {
         const response = await fetch(url, { mode: 'no-cors' });
         if (response.ok || response.type === 'opaque') await cache.put(url, response);
-      } catch (_) { /* The browser may already have the script cached. */ }
+      } catch (_) { /* Firebase may already be available in the browser cache. */ }
     }));
     await self.skipWaiting();
   })());
@@ -47,7 +54,7 @@ self.addEventListener('fetch', event => {
   event.respondWith((async () => {
     const cache = await caches.open(CACHE_NAME);
     const cached = await cache.match(request, { ignoreSearch: isAppAsset });
-    if (cached && (isFirebaseScript || !self.navigator?.onLine)) return cached;
+    if (cached && (isFirebaseScript || self.navigator?.onLine === false)) return cached;
     try {
       const fresh = await fetch(request);
       if (fresh.ok || fresh.type === 'opaque') cache.put(request, fresh.clone()).catch(() => {});
