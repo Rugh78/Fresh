@@ -19,6 +19,12 @@ function startup({ search = '', stored = null } = {}) {
     URLSearchParams,
     console: { error() {} },
     applyDark() {},
+    authReady: false,
+    navigator: { onLine: true },
+    restoreCachedList: () => Promise.resolve(false),
+    updateSyncStatus() {},
+    subscribeToList() {},
+    flushOutbox() {},
     window: { location: { search } },
     localStorage: { getItem: () => stored },
     document: { getElementById(id) { return elements[id] ||= { hidden: false, setAttribute() {} }; } },
@@ -74,20 +80,23 @@ test('failed authentication keeps list access closed and offers retry', async ()
   const s = startup({ stored: 'SAVED1' });
   s.auth(null);
   await s.deny();
+  await Promise.resolve();
   assert.deepEqual(s.opened, []);
   assert.deepEqual(s.pages, []);
   assert.equal(s.elements.startupRetry.hidden, false);
   assert.match(s.elements.startupMessage.textContent, /Couldn't connect/);
 });
 
-test('timeout and auth listener failure offer recovery without showing the landing page', () => {
+test('timeout and auth listener failure offer recovery without showing the landing page', async () => {
   const slow = startup({ stored: 'SAVED1' });
   slow.expire();
+  await Promise.resolve();
   assert.equal(slow.elements.startupRetry.hidden, false);
   slow.auth({ uid: 'anonymous' });
   assert.deepEqual(slow.opened, ['SAVED1']);
   const failed = startup();
   failed.error();
+  await Promise.resolve();
   assert.deepEqual(failed.pages, []);
   assert.equal(failed.elements.startupRetry.hidden, false);
 });
