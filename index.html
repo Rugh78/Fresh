@@ -771,6 +771,9 @@ function initializeApp() {
 }
 // This script is after the page markup: do not wait for fonts and images to load.
 initializeApp();
+if ('serviceWorker' in navigator) {
+  window.addEventListener('load', () => navigator.serviceWorker.register('/service-worker.js').catch(e => console.warn('Offline app shell unavailable:', e)));
+}
 document.addEventListener('click', e => { if (!e.target.closest('.menu-wrap')) closeMenu(); });
 
 function showPage(id) {
