@@ -357,6 +357,7 @@
         <div class="header-title">FreshList</div>
         <div class="header-sub">
           <span class="status-dot" id="statusDot"></span>
+          <span id="syncStatus" style="font-size:10px">Connecting…</span>
           <span id="listCode" style="font-weight:700;letter-spacing:.05em"></span>
           <span id="headerCount"></span>
         </div>
@@ -576,6 +577,127 @@ let newListType = 'grocery';
 let dbUnsub = null;
 let templates = JSON.parse(localStorage.getItem('fl-tpl') || '[]');
 let dark = localStorage.getItem('fl-dark') === 'true';
+let localDbPromise = null;
+let localCacheReady = false;
+let cachedListReady = false;
+let flushingOutbox = false;
+let authReady = false;
+
+function openLocalDB() {
+  if (localDbPromise) return localDbPromise;
+  localDbPromise = new Promise((resolve, reject) => {
+    const request = indexedDB.open('freshlist-offline-v1', 1);
+    request.onupgradeneeded = () => {
+      const database = request.result;
+      if (!database.objectStoreNames.contains('lists')) database.createObjectStore('lists', { keyPath: 'listId' });
+      if (!database.objectStoreNames.contains('outbox')) database.createObjectStore('outbox', { keyPath: 'id' });
+    };
+    request.onsuccess = () => { localCacheReady = true; resolve(request.result); };
+    request.onerror = () => reject(request.error);
+  });
+  return localDbPromise;
+}
+async function localStore(store, mode, action) {
+  const database = await openLocalDB();
+  return new Promise((resolve, reject) => {
+    const tx = database.transaction(store, mode);
+    const request = action(tx.objectStore(store));
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+    tx.onabort = () => reject(tx.error || new Error('Local storage transaction failed'));
+  });
+}
+async function cacheCurrentList() {
+  if (!listId) return;
+  try {
+    await localStore('lists', 'readwrite', store => store.put({
+      listId, boards: JSON.parse(JSON.stringify(boards || {})),
+      itemsByBoard: JSON.parse(JSON.stringify(itemsByBoard || {})),
+      savedAt: Date.now()
+    }));
+  } catch (e) { console.warn('Local list cache unavailable:', e); }
+}
+async function restoreCachedList(id) {
+  if (!id) return false;
+  try {
+    const cached = await localStore('lists', 'readonly', store => store.get(id));
+    if (!cached) return false;
+    listId = id;
+    boards = cached.boards || {};
+    itemsByBoard = cached.itemsByBoard || {};
+    cachedListReady = true;
+    if (!currentBoardId || !boards[currentBoardId]) currentBoardId = boardOrderIds()[0] || null;
+    if (currentBoardId) localStorage.setItem('fl-board', currentBoardId);
+    localStorage.setItem('fl-last-list', id);
+    document.getElementById('listCode').textContent = id;
+    document.getElementById('shareCode').textContent = id;
+    updateInputUI();
+    renderTabs();
+    renderList();
+    showPage('app');
+    updateSyncStatus();
+    return true;
+  } catch (e) { console.warn('Could not restore local list:', e); return false; }
+}
+async function enqueueItemOp(op) {
+  op.id = op.id || (crypto.randomUUID ? crypto.randomUUID() : 'op-' + Date.now() + '-' + Math.random().toString(36).slice(2));
+  op.createdAt = Date.now();
+  await localStore('outbox', 'readwrite', store => store.put(op));
+  await cacheCurrentList();
+  updateSyncStatus();
+  flushOutbox();
+}
+async function pendingOps(id) {
+  const all = await localStore('outbox', 'readonly', store => store.getAll());
+  return (all || []).filter(op => op.listId === id).sort((a,b) => a.createdAt - b.createdAt);
+}
+async function applyPendingToItems(boardId, remoteItems) {
+  const result = { ...(remoteItems || {}) };
+  const ops = await pendingOps(listId);
+  for (const op of ops) {
+    if (op.boardId !== boardId) continue;
+    if (op.type === 'set') result[op.itemId] = op.item;
+    else if (op.type === 'update' && result[op.itemId]) result[op.itemId] = { ...result[op.itemId], ...op.patch };
+    else if (op.type === 'remove') delete result[op.itemId];
+  }
+  return result;
+}
+async function flushOutbox() {
+  if (flushingOutbox || !navigator.onLine || !authReady || !firebase.auth().currentUser || !listId) return;
+  flushingOutbox = true;
+  updateSyncStatus();
+  try {
+    const ops = await pendingOps(listId);
+    for (const op of ops) {
+      const ref = db.ref(`lists/${op.listId}/boards/${op.boardId}/items/${op.itemId}`);
+      try {
+        if (op.type === 'set') await ref.set(op.item);
+        else if (op.type === 'update') await ref.update(op.patch);
+        else if (op.type === 'remove') await ref.remove();
+        await localStore('outbox', 'readwrite', store => store.delete(op.id));
+      } catch (e) { console.warn('Offline changes are waiting to sync:', e); break; }
+    }
+  } catch (e) { console.warn('Could not process offline changes:', e); }
+  flushingOutbox = false;
+  await cacheCurrentList();
+  updateSyncStatus();
+}
+function updateSyncStatus() {
+  const el = document.getElementById('syncStatus');
+  const dot = document.getElementById('statusDot');
+  if (!el || !dot) return;
+  if (!navigator.onLine) { el.textContent = 'Offline'; dot.classList.remove('online'); return; }
+  pendingOps(listId).then(ops => {
+    if (!el.isConnected) return;
+    if (!navigator.onLine) { el.textContent = 'Offline'; dot.classList.remove('online'); }
+    else if (ops.length) { el.textContent = ops.length + ' waiting to sync'; dot.classList.remove('online'); }
+    else if (authReady) { el.textContent = 'Synced'; dot.classList.add('online'); }
+    else { el.textContent = 'Connecting…'; dot.classList.remove('online'); }
+  }).catch(() => { el.textContent = 'Saved on device'; dot.classList.remove('online'); });
+}
+window.addEventListener('online', () => { updateSyncStatus(); if (authReady && listId) { subscribeToList(); flushOutbox(); } });
+window.addEventListener('offline', updateSyncStatus);
+
 
 function curBoard() { return boards[currentBoardId]; }
 function curCfg() { const b = curBoard(); return b ? (LIST_TYPES[b.type] || LIST_TYPES.custom) : LIST_TYPES.custom; }
@@ -588,6 +710,18 @@ let anonymousSignInStarted = false;
 let startupTimer;
 function showStartupError() {
   clearTimeout(startupTimer);
+  const last = new URLSearchParams(window.location.search).get('list') || localStorage.getItem('fl-last-list');
+  if (last && !cachedListReady) {
+    restoreCachedList(last.toUpperCase()).then(ok => {
+      if (ok) { appStartupComplete = true; document.getElementById('startup').setAttribute('aria-busy', 'false'); }
+      else showStartupFailure();
+    });
+    return;
+  }
+  if (cachedListReady) return;
+  showStartupFailure();
+}
+function showStartupFailure() {
   document.getElementById('startup').setAttribute('aria-busy', 'false');
   document.getElementById('startupSpinner').hidden = true;
   document.getElementById('startupMessage').textContent = "Couldn't connect securely. Check your connection and try again.";
@@ -596,9 +730,16 @@ function showStartupError() {
 
 function initializeApp() {
   applyDark();
-  startupTimer = setTimeout(() => {
-    if (!appStartupComplete) showStartupError();
-  }, 20000);
+  startupTimer = setTimeout(() => { if (!appStartupComplete) showStartupError(); }, 20000);
+  const requested = new URLSearchParams(window.location.search).get('list') || localStorage.getItem('fl-last-list');
+  if (requested) restoreCachedList(requested.toUpperCase()).then(ok => {
+    if (ok) {
+      appStartupComplete = true;
+      clearTimeout(startupTimer);
+      document.getElementById('startup').setAttribute('aria-busy', 'false');
+      if (authReady) subscribeToList();
+    }
+  });
   firebase.auth().onAuthStateChanged(user => {
     if (!user) {
       if (!anonymousSignInStarted) {
@@ -610,22 +751,22 @@ function initializeApp() {
       }
       return;
     }
-    if (appStartupComplete) return;
-    appStartupComplete = true;
+    authReady = true;
     clearTimeout(startupTimer);
     document.getElementById('startup').setAttribute('aria-busy', 'false');
-
-    const urlParams = new URLSearchParams(window.location.search);
-    const codeFromUrl = urlParams.get('list');
-    const lastUsed = localStorage.getItem('fl-last-list');
-
-    if (codeFromUrl) {
-      enterList(codeFromUrl.toUpperCase());
-    } else if (lastUsed) {
-      enterList(lastUsed.toUpperCase());
-    } else {
-      showPage('landing');
+    if (listId) {
+      subscribeToList();
+      flushOutbox();
+      appStartupComplete = true;
+      return;
     }
+    if (appStartupComplete) return;
+    appStartupComplete = true;
+    const codeFromUrl = new URLSearchParams(window.location.search).get('list');
+    const lastUsed = localStorage.getItem('fl-last-list');
+    if (codeFromUrl) enterList(codeFromUrl.toUpperCase());
+    else if (lastUsed) enterList(lastUsed.toUpperCase());
+    else showPage('landing');
   }, showStartupError);
 }
 // This script is after the page markup: do not wait for fonts and images to load.
@@ -665,19 +806,20 @@ function joinList() {
   if (code.length >= 4) enterList(code);
 }
 
-function enterList(id) {
+async function enterList(id) {
   cancelVoice();
   listId = id;
   localStorage.setItem('fl-last-list', id);
-
   const url = new URL(window.location);
   url.searchParams.set('list', id);
   window.history.replaceState({}, '', url);
+  await restoreCachedList(id);
   document.getElementById('listCode').textContent = id;
   document.getElementById('shareCode').textContent = id;
   showPage('app');
-  subscribeToList();
+  if (authReady && navigator.onLine) subscribeToList();
   updateTplCount();
+  updateSyncStatus();
 }
 
 function switchList() {
@@ -717,9 +859,10 @@ async function seedDefaultBoards() {
 }
 
 function subscribeToList() {
+  if (!listId || !authReady || !navigator.onLine) { updateSyncStatus(); return; }
+  if (dbUnsub) { dbUnsub(); dbUnsub = null; }
   boardsRef = db.ref(`lists/${listId}/boards`);
   boardsHandler = async snap => {
-    document.getElementById('statusDot').classList.add('online');
     const val = snap.val();
     if (!val) {
       if (!seedingInProgress) {
@@ -730,6 +873,7 @@ function subscribeToList() {
       return; // seeding triggers this handler again
     }
     boards = val;
+    await cacheCurrentList();
     const ids = boardOrderIds();
     if (!currentBoardId || !boards[currentBoardId]) {
       currentBoardId = ids[0];
@@ -741,6 +885,8 @@ function subscribeToList() {
     renderList();
   };
   boardsRef.on('value', boardsHandler);
+  updateSyncStatus();
+  flushOutbox();
 
   dbUnsub = () => {
     if (boardsRef && boardsHandler) boardsRef.off('value', boardsHandler);
@@ -754,9 +900,13 @@ function syncItemSubscriptions(ids) {
     if (boardItemUnsubs[id]) return;
     const r = db.ref(`lists/${listId}/boards/${id}/items`);
     const handler = snap => {
-      itemsByBoard[id] = snap.val() || {};
-      renderTabs();
-      if (id === currentBoardId) renderList();
+      applyPendingToItems(id, snap.val() || {}).then(merged => {
+        itemsByBoard[id] = merged;
+        cacheCurrentList();
+        renderTabs();
+        if (id === currentBoardId) renderList();
+        updateSyncStatus();
+      });
     };
     r.on('value', handler);
     boardItemUnsubs[id] = () => r.off('value', handler);
@@ -796,6 +946,7 @@ function selectBoard(id) {
   updateInputUI();
   renderTabs();
   renderList();
+  updateSyncStatus();
 }
 
 // --- 6b. REORDER LISTS (menu-driven — simpler & far more reliable than drag) ---
@@ -981,11 +1132,12 @@ async function addItems() {
   }
 
   try {
-    const itemsRef = db.ref(`lists/${targetListId}/boards/${targetBoardId}/items`);
-    const updates = {};
-    itemList.forEach(item => { updates[itemsRef.push().key] = item; });
-    await itemsRef.update(updates);
     if (listId === targetListId && currentBoardId === targetBoardId) {
+      const additions = {};
+      itemList.forEach(item => { additions[db.ref(`lists/${targetListId}/boards/${targetBoardId}/items`).push().key] = item; });
+      itemsByBoard[targetBoardId] = { ...(itemsByBoard[targetBoardId] || {}), ...additions };
+      renderTabs(); renderList();
+      for (const [itemId, item] of Object.entries(additions)) await enqueueItemOp({ listId: targetListId, boardId: targetBoardId, type: 'set', itemId, item });
       if (input.value.trim() === rawValue) input.value = '';
       input.focus();
     }
@@ -1144,13 +1296,26 @@ function itemHTML(item, cfg) {
   </div>`;
 }
 
-function toggleItem(id) { db.ref(`lists/${listId}/boards/${currentBoardId}/items/${id}`).update({ checked: !curItems()[id]?.checked }); }
-function deleteItem(id) { db.ref(`lists/${listId}/boards/${currentBoardId}/items/${id}`).remove(); }
-function clearList() {
+async function toggleItem(id) {
+  const item = curItems()[id]; if (!item) return;
+  const patch = { checked: !item.checked };
+  itemsByBoard[currentBoardId][id] = { ...item, ...patch };
+  renderTabs(); renderList();
+  await enqueueItemOp({ listId, boardId: currentBoardId, type: 'update', itemId: id, patch });
+}
+async function deleteItem(id) {
+  delete itemsByBoard[currentBoardId][id];
+  renderTabs(); renderList();
+  await enqueueItemOp({ listId, boardId: currentBoardId, type: 'remove', itemId: id });
+}
+async function clearList() {
   if (voiceSession || document.getElementById('addBtn').disabled) return;
-  const b = curBoard();
-  if (!b) return;
-  if (confirm(`Clear the entire "${b.name}" list?`)) db.ref(`lists/${listId}/boards/${currentBoardId}/items`).remove();
+  const b = curBoard(); if (!b) return;
+  if (!confirm(`Clear the entire "${b.name}" list?`)) return;
+  const ids = Object.keys(curItems());
+  itemsByBoard[currentBoardId] = {};
+  renderTabs(); renderList();
+  for (const itemId of ids) await enqueueItemOp({ listId, boardId: currentBoardId, type: 'remove', itemId });
 }
 
 async function deleteBoard() {
@@ -1182,7 +1347,9 @@ async function saveEdit(id) {
   }
   const noteInp = document.getElementById(`ni-${id}`);
   if (noteInp) updates.note = noteInp.value.trim();
-  await db.ref(`lists/${listId}/boards/${currentBoardId}/items/${id}`).update(updates);
+  itemsByBoard[currentBoardId][id] = { ...curItems()[id], ...updates };
+  renderList();
+  await enqueueItemOp({ listId, boardId: currentBoardId, type: 'update', itemId: id, patch: updates });
   closeEdit(id);
 }
 function openEdit(id) {
