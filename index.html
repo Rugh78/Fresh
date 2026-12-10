@@ -583,6 +583,19 @@ let localCacheReady = false;
 let cachedListReady = false;
 let flushingOutbox = false;
 let authReady = false;
+let lastSyncError = '';
+let syncRetryTimer = null;
+let syncRetryDelay = 2000;
+
+function scheduleSyncRetry() {
+  if (syncRetryTimer || !navigator.onLine || !authReady || !listId) return;
+  const delay = syncRetryDelay;
+  syncRetryDelay = Math.min(syncRetryDelay * 2, 60000);
+  syncRetryTimer = setTimeout(() => {
+    syncRetryTimer = null;
+    flushOutbox();
+  }, delay);
+}
 
 function openLocalDB() {
   if (localDbPromise) return localDbPromise;
@@ -714,8 +727,10 @@ async function applyPendingToItems(boardId, remoteItems) {
 }
 async function flushOutbox() {
   if (flushingOutbox || !navigator.onLine || !authReady || !firebase.auth().currentUser || !listId) return;
+  if (syncRetryTimer) { clearTimeout(syncRetryTimer); syncRetryTimer = null; }
   flushingOutbox = true;
   updateSyncStatus();
+  let failed = false;
   try {
     const ops = await pendingOps(listId);
     for (const op of ops) {
@@ -725,7 +740,7 @@ async function flushOutbox() {
           await ref.set(op.item);
         } else if (op.type === 'update') {
           const result = await ref.transaction(current => current ? { ...current, ...op.patch } : undefined);
-          if (!result.committed) throw new Error('Item update was not committed');
+          if (!result.committed) throw new Error('Item update was not committed (the item may no longer exist on the server)');
         } else if (op.type === 'remove') {
           await ref.remove();
         } else {
@@ -740,18 +755,25 @@ async function flushOutbox() {
         if (remoteMatchesOp(op, confirmed.val())) {
           await localStore('outbox', 'readwrite', store => store.delete(op.id));
         }
+        lastSyncError = '';
+        syncRetryDelay = 2000;
       } catch (e) {
-        console.warn('Offline changes are waiting to sync:', e);
+        failed = true;
+        lastSyncError = String(e && (e.code || e.message) || e).slice(0, 100);
+        console.warn('FreshList sync failed; queued changes were preserved:', e);
         break;
       }
     }
   } catch (e) {
+    failed = true;
+    lastSyncError = String(e && (e.code || e.message) || e).slice(0, 100);
     console.warn('Could not process offline changes:', e);
   } finally {
     flushingOutbox = false;
   }
   await cacheCurrentList();
   updateSyncStatus();
+  if (failed) scheduleSyncRetry();
 }
 function updateSyncStatus() {
   const el = document.getElementById('syncStatus');
@@ -760,11 +782,12 @@ function updateSyncStatus() {
   if (!navigator.onLine) { el.textContent = 'Offline'; dot.classList.remove('online'); return; }
   pendingOps(listId).then(ops => {
     if (!el.isConnected) return;
-    if (!navigator.onLine) { el.textContent = 'Offline'; dot.classList.remove('online'); }
-    else if (ops.length) { el.textContent = ops.length + ' waiting to sync'; dot.classList.remove('online'); }
-    else if (authReady) { el.textContent = 'Synced'; dot.classList.add('online'); }
-    else { el.textContent = 'Connecting…'; dot.classList.remove('online'); }
-  }).catch(() => { el.textContent = 'Saved on device'; dot.classList.remove('online'); });
+    if (!navigator.onLine) { el.textContent = 'Offline'; el.title = 'Changes are saved on this device and will sync when online.'; dot.classList.remove('online'); }
+    else if (ops.length && lastSyncError) { el.textContent = 'Sync error · ' + lastSyncError; el.title = ops.length + ' change(s) are still saved on this device. Last Firebase error: ' + lastSyncError; dot.classList.remove('online'); }
+    else if (ops.length) { el.textContent = ops.length + ' waiting to sync'; el.title = ops.length + ' change(s) are saved on this device and waiting for Firebase.'; dot.classList.remove('online'); }
+    else if (authReady) { el.textContent = 'Synced'; el.title = 'All changes are synced.'; dot.classList.add('online'); }
+    else { el.textContent = 'Connecting…'; el.title = 'Connecting to Firebase…'; dot.classList.remove('online'); }
+  }).catch(() => { el.textContent = 'Saved on device'; el.title = 'Could not read the local sync queue.'; dot.classList.remove('online'); });
 }
 window.addEventListener('online', () => { updateSyncStatus(); if (authReady && listId) { subscribeToList(); flushOutbox(); } });
 window.addEventListener('offline', updateSyncStatus);
