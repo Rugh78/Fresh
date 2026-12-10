@@ -817,7 +817,12 @@ async function enterList(id) {
   const url = new URL(window.location);
   url.searchParams.set('list', id);
   window.history.replaceState({}, '', url);
-  await restoreCachedList(id);
+  const restored = await restoreCachedList(id);
+  if (!restored) {
+    boards = {};
+    itemsByBoard = {};
+    currentBoardId = localStorage.getItem('fl-board') || null;
+  }
   document.getElementById('listCode').textContent = id;
   document.getElementById('shareCode').textContent = id;
   showPage('app');
