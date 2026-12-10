@@ -660,19 +660,35 @@ async function enqueueItemOp(op) {
   updateSyncStatus();
   flushOutbox();
 }
-async function pendingOps(id) {
+async function allQueuedOps(id) {
   const all = await localStore('outbox', 'readonly', store => store.getAll());
   return (all || []).filter(op => op.listId === id).sort((a,b) => a.createdAt - b.createdAt);
 }
+async function pendingOps(id) {
+  // A synced remove remains as a local tombstone so a late/stale Firebase
+  // snapshot can never resurrect an item deleted while this device was offline.
+  return (await allQueuedOps(id)).filter(op => !op.syncedAt);
+}
 async function applyPendingToItems(boardId, remoteItems) {
   const result = { ...(remoteItems || {}) };
-  const ops = await pendingOps(listId);
+  const ops = await allQueuedOps(listId);
+  let retryDeletes = false;
   for (const op of ops) {
     if (op.boardId !== boardId) continue;
-    if (op.type === 'set') result[op.itemId] = op.item;
-    else if (op.type === 'update' && result[op.itemId]) result[op.itemId] = { ...result[op.itemId], ...op.patch };
-    else if (op.type === 'remove') delete result[op.itemId];
+    if (op.type === 'set' && !op.syncedAt) result[op.itemId] = op.item;
+    else if (op.type === 'update' && !op.syncedAt && result[op.itemId]) result[op.itemId] = { ...result[op.itemId], ...op.patch };
+    else if (op.type === 'remove') {
+      delete result[op.itemId];
+      // If Firebase emits an older snapshot containing a previously deleted
+      // item, re-queue the delete rather than allowing it back into the UI.
+      if (op.syncedAt && Object.prototype.hasOwnProperty.call(remoteItems || {}, op.itemId)) {
+        op.syncedAt = null;
+        await localStore('outbox', 'readwrite', store => store.put(op));
+        retryDeletes = true;
+      }
+    }
   }
+  if (retryDeletes) setTimeout(() => flushOutbox(), 0);
   return result;
 }
 async function flushOutbox() {
@@ -686,7 +702,14 @@ async function flushOutbox() {
       try {
         if (op.type === 'set') await ref.set(op.item);
         else if (op.type === 'update') await ref.transaction(current => current ? { ...current, ...op.patch } : undefined);
-        else if (op.type === 'remove') await ref.remove();
+        else if (op.type === 'remove') {
+          await ref.remove();
+          // Keep a durable tombstone after server acknowledgement. A stale
+          // cached snapshot can arrive after this point and must stay hidden.
+          op.syncedAt = Date.now();
+          await localStore('outbox', 'readwrite', store => store.put(op));
+          continue;
+        }
         await localStore('outbox', 'readwrite', store => store.delete(op.id));
       } catch (e) { console.warn('Offline changes are waiting to sync:', e); break; }
     }
