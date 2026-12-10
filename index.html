@@ -670,35 +670,46 @@ async function allQueuedOps(id) {
   return (all || []).filter(op => op.listId === id).sort((a,b) => a.createdAt - b.createdAt);
 }
 async function pendingOps(id) {
-  // A synced remove remains as a local tombstone so a late/stale Firebase
-  // snapshot can never resurrect an item deleted while this device was offline.
   return (await allQueuedOps(id)).filter(op => !op.syncedAt);
+}
+function remoteMatchesOp(op, remoteItem) {
+  if (op.type === 'remove') return remoteItem == null;
+  if (op.type === 'set') return !!remoteItem && JSON.stringify(remoteItem) === JSON.stringify(op.item);
+  if (op.type === 'update') {
+    if (!remoteItem) return false;
+    return Object.keys(op.patch || {}).every(key => remoteItem[key] === op.patch[key]);
+  }
+  return false;
 }
 async function applyPendingToItems(boardId, remoteItems) {
   const result = { ...(remoteItems || {}) };
   const ops = await allQueuedOps(listId);
-  let retryDeletes = false;
+  let retry = false;
   for (const op of ops) {
     if (op.boardId !== boardId) continue;
-    if (op.type === 'set' && !op.syncedAt) result[op.itemId] = op.item;
-    else if (op.type === 'update' && !op.syncedAt && result[op.itemId]) result[op.itemId] = { ...result[op.itemId], ...op.patch };
-    else if (op.type === 'remove') {
+    const remoteItem = (remoteItems || {})[op.itemId];
+    // An acknowledged operation is removed only after a Firebase snapshot
+    // actually contains its result. Until then, keep it as a local overlay.
+    if (op.syncedAt && remoteMatchesOp(op, remoteItem)) {
+      await localStore('outbox', 'readwrite', store => store.delete(op.id));
+      continue;
+    }
+    if (op.type === 'set') {
+      result[op.itemId] = op.item;
+    } else if (op.type === 'update') {
+      if (result[op.itemId]) result[op.itemId] = { ...result[op.itemId], ...op.patch };
+    } else if (op.type === 'remove') {
       delete result[op.itemId];
-      // Any snapshot containing an item with a local delete operation is stale
-      // until proven otherwise. Retry even when the previous delete was never
-      // acknowledged (e.g. connectivity returned before Firebase was ready).
-      if (Object.prototype.hasOwnProperty.call(remoteItems || {}, op.itemId)) {
+      if (remoteItem != null) {
         if (op.syncedAt) {
           op.syncedAt = null;
           await localStore('outbox', 'readwrite', store => store.put(op));
         }
-        retryDeletes = true;
+        retry = true;
       }
     }
   }
-  // Delay until the current snapshot/flush callback has unwound; otherwise a
-  // retry can be swallowed by the global flushingOutbox guard.
-  if (retryDeletes) setTimeout(() => flushOutbox(), 500);
+  if (retry) setTimeout(() => flushOutbox(), 500);
   return result;
 }
 async function flushOutbox() {
@@ -710,21 +721,35 @@ async function flushOutbox() {
     for (const op of ops) {
       const ref = db.ref(`lists/${op.listId}/boards/${op.boardId}/items/${op.itemId}`);
       try {
-        if (op.type === 'set') await ref.set(op.item);
-        else if (op.type === 'update') await ref.transaction(current => current ? { ...current, ...op.patch } : undefined);
-        else if (op.type === 'remove') {
+        if (op.type === 'set') {
+          await ref.set(op.item);
+        } else if (op.type === 'update') {
+          const result = await ref.transaction(current => current ? { ...current, ...op.patch } : undefined);
+          if (!result.committed) throw new Error('Item update was not committed');
+        } else if (op.type === 'remove') {
           await ref.remove();
-          // Keep a durable tombstone after server acknowledgement. A stale
-          // cached snapshot can arrive after this point and must stay hidden.
-          op.syncedAt = Date.now();
-          await localStore('outbox', 'readwrite', store => store.put(op));
+        } else {
+          await localStore('outbox', 'readwrite', store => store.delete(op.id));
           continue;
         }
-        await localStore('outbox', 'readwrite', store => store.delete(op.id));
-      } catch (e) { console.warn('Offline changes are waiting to sync:', e); break; }
+        // Keep the operation as an overlay until the server confirms the exact
+        // value. This closes the gap between write acknowledgement and listeners.
+        op.syncedAt = Date.now();
+        await localStore('outbox', 'readwrite', store => store.put(op));
+        const confirmed = await ref.once('value');
+        if (remoteMatchesOp(op, confirmed.val())) {
+          await localStore('outbox', 'readwrite', store => store.delete(op.id));
+        }
+      } catch (e) {
+        console.warn('Offline changes are waiting to sync:', e);
+        break;
+      }
     }
-  } catch (e) { console.warn('Could not process offline changes:', e); }
-  flushingOutbox = false;
+  } catch (e) {
+    console.warn('Could not process offline changes:', e);
+  } finally {
+    flushingOutbox = false;
+  }
   await cacheCurrentList();
   updateSyncStatus();
 }
@@ -955,14 +980,18 @@ function syncItemSubscriptions(ids) {
   ids.forEach(id => {
     if (boardItemUnsubs[id]) return;
     const r = db.ref(`lists/${listId}/boards/${id}/items`);
+    let snapshotVersion = 0;
     const handler = snap => {
+      const version = ++snapshotVersion;
       applyPendingToItems(id, snap.val() || {}).then(merged => {
+        // Ignore an older async merge if a newer Firebase snapshot arrived.
+        if (version !== snapshotVersion) return;
         itemsByBoard[id] = merged;
         cacheCurrentList();
         renderTabs();
         if (id === currentBoardId) renderList();
         updateSyncStatus();
-      });
+      }).catch(e => console.warn('Could not merge list updates:', e));
     };
     r.on('value', handler);
     boardItemUnsubs[id] = () => r.off('value', handler);
