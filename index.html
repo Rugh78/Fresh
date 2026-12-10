@@ -770,11 +770,13 @@ function initializeApp() {
     else showPage('landing');
   }, showStartupError);
 }
-// This script is after the page markup: do not wait for fonts and images to load.
-initializeApp();
+// Register the offline app shell immediately; do not make registration depend
+// on Firebase startup completing successfully or on the window load event.
 if ('serviceWorker' in navigator) {
-  window.addEventListener('load', () => navigator.serviceWorker.register('/service-worker.js').catch(e => console.warn('Offline app shell unavailable:', e)));
+  navigator.serviceWorker.register('/service-worker.js', { updateViaCache: 'none' })
+    .catch(e => console.warn('Offline app shell unavailable:', e));
 }
+initializeApp();
 document.addEventListener('click', e => { if (!e.target.closest('.menu-wrap')) closeMenu(); });
 
 function showPage(id) {
