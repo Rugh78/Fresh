@@ -638,6 +638,11 @@ async function restoreCachedList(id) {
     listId = id;
     boards = cached.boards || {};
     itemsByBoard = cached.itemsByBoard || {};
+    // Reapply durable local operations before rendering cached data. This prevents
+    // a stale cache write from resurrecting an item deleted offline.
+    for (const boardId of Object.keys(boards)) {
+      itemsByBoard[boardId] = await applyPendingToItems(boardId, itemsByBoard[boardId] || {});
+    }
     cachedListReady = true;
     if (!currentBoardId || !boards[currentBoardId]) currentBoardId = boardOrderIds()[0] || null;
     if (currentBoardId) localStorage.setItem('fl-board', currentBoardId);
@@ -679,16 +684,21 @@ async function applyPendingToItems(boardId, remoteItems) {
     else if (op.type === 'update' && !op.syncedAt && result[op.itemId]) result[op.itemId] = { ...result[op.itemId], ...op.patch };
     else if (op.type === 'remove') {
       delete result[op.itemId];
-      // If Firebase emits an older snapshot containing a previously deleted
-      // item, re-queue the delete rather than allowing it back into the UI.
-      if (op.syncedAt && Object.prototype.hasOwnProperty.call(remoteItems || {}, op.itemId)) {
-        op.syncedAt = null;
-        await localStore('outbox', 'readwrite', store => store.put(op));
+      // Any snapshot containing an item with a local delete operation is stale
+      // until proven otherwise. Retry even when the previous delete was never
+      // acknowledged (e.g. connectivity returned before Firebase was ready).
+      if (Object.prototype.hasOwnProperty.call(remoteItems || {}, op.itemId)) {
+        if (op.syncedAt) {
+          op.syncedAt = null;
+          await localStore('outbox', 'readwrite', store => store.put(op));
+        }
         retryDeletes = true;
       }
     }
   }
-  if (retryDeletes) setTimeout(() => flushOutbox(), 0);
+  // Delay until the current snapshot/flush callback has unwound; otherwise a
+  // retry can be swallowed by the global flushingOutbox guard.
+  if (retryDeletes) setTimeout(() => flushOutbox(), 500);
   return result;
 }
 async function flushOutbox() {
