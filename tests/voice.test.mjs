@@ -133,7 +133,7 @@ test('adding while switching boards saves only to the original board', async () 
   assert.equal(s.writes[0].path, 'lists/HOUSE/boards/grocery/items');
 });
 
-test('quick clear respects confirmation and only removes the current list items', () => {
+test('quick clear respects confirmation and only removes the current list items', async () => {
   const s = setup();
   const queued = [];
   s.context.itemsByBoard = { grocery: { a: {}, b: {} } };
