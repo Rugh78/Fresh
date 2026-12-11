@@ -670,6 +670,26 @@ async function restoreCachedList(id) {
     return true;
   } catch (e) { console.warn('Could not restore local list:', e); return false; }
 }
+function assignQueueSequences(existing, additions) {
+  const ordered = [...existing].sort((a,b) =>
+    (a.sequence ?? Number.MAX_SAFE_INTEGER) - (b.sequence ?? Number.MAX_SAFE_INTEGER) ||
+    a.createdAt - b.createdAt || String(a.id).localeCompare(String(b.id))
+  );
+  let sequence = 0;
+  ordered.forEach(op => {
+    if (!Number.isSafeInteger(op.sequence)) op.sequence = ++sequence;
+    else sequence = Math.max(sequence, op.sequence);
+  });
+  return {
+    existing: ordered,
+    additions: additions.map((source, index) => ({
+      ...source,
+      id: source.id || (crypto.randomUUID ? crypto.randomUUID() : 'op-' + Date.now() + '-' + index + '-' + Math.random().toString(36).slice(2)),
+      createdAt: Date.now(),
+      sequence: ++sequence
+    }))
+  };
+}
 async function enqueueItemOp(op) { return enqueueItemOps([op]); }
 async function enqueueItemOps(ops) {
   if (!ops || !ops.length) return;
@@ -682,23 +702,9 @@ async function enqueueItemOps(ops) {
       try {
         const queued = request.result || [];
         const listKey = ops[0].listId;
-        const existing = queued.filter(op => op.listId === listKey).sort((a,b) =>
-          (a.sequence ?? Number.MAX_SAFE_INTEGER) - (b.sequence ?? Number.MAX_SAFE_INTEGER) ||
-          a.createdAt - b.createdAt || String(a.id).localeCompare(String(b.id))
-        );
-        let sequence = 0;
-        existing.forEach(op => {
-          if (!Number.isSafeInteger(op.sequence)) op.sequence = ++sequence;
-          else sequence = Math.max(sequence, op.sequence);
-          store.put(op);
-        });
-        ops.forEach((source, index) => {
-          const op = { ...source };
-          op.id = op.id || (crypto.randomUUID ? crypto.randomUUID() : 'op-' + Date.now() + '-' + index + '-' + Math.random().toString(36).slice(2));
-          op.createdAt = Date.now();
-          op.sequence = ++sequence;
-          store.put(op);
-        });
+        const sequenceResult = assignQueueSequences(queued.filter(op => op.listId === listKey), ops);
+        sequenceResult.existing.forEach(op => store.put(op));
+        sequenceResult.additions.forEach(op => store.put(op));
       } catch (error) { tx.abort(); reject(error); }
     };
     request.onerror = () => { tx.abort(); reject(request.error || new Error('Could not read sync queue')); };
