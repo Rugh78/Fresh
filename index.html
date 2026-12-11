@@ -683,7 +683,9 @@ async function allQueuedOps(id) {
   return (all || []).filter(op => op.listId === id).sort((a,b) => a.createdAt - b.createdAt);
 }
 async function pendingOps(id) {
-  return (await allQueuedOps(id)).filter(op => !op.syncedAt);
+  // Include acknowledged-but-not-yet-confirmed operations. Later operations
+  // must never overtake them in the per-list outbox.
+  return allQueuedOps(id);
 }
 function remoteMatchesOp(op, remoteItem) {
   if (op.type === 'remove') return remoteItem == null;
@@ -728,33 +730,57 @@ async function applyPendingToItems(boardId, remoteItems) {
 async function flushOutbox() {
   if (flushingOutbox || !navigator.onLine || !authReady || !firebase.auth().currentUser || !listId) return;
   if (syncRetryTimer) { clearTimeout(syncRetryTimer); syncRetryTimer = null; }
+  const activeListId = listId;
   flushingOutbox = true;
   updateSyncStatus();
   let failed = false;
   try {
-    const ops = await pendingOps(listId);
+    // Read the complete queue, including writes acknowledged by Firebase but
+    // not yet observed in a confirming server snapshot. Preserve FIFO order.
+    const ops = await allQueuedOps(activeListId);
     for (const op of ops) {
       const ref = db.ref(`lists/${op.listId}/boards/${op.boardId}/items/${op.itemId}`);
       try {
+        // A previous attempt may have completed its write but missed the
+        // confirming snapshot. Verify it before allowing a later op through.
+        if (op.syncedAt) {
+          const existing = await ref.once('value');
+          if (remoteMatchesOp(op, existing.val())) {
+            await localStore('outbox', 'readwrite', store => store.delete(op.id));
+            continue;
+          }
+        }
+
         if (op.type === 'set') {
           await ref.set(op.item);
         } else if (op.type === 'update') {
+          // A preceding queued "set" for this item has already been processed
+          // because the outbox is FIFO. If the item is still absent, this is a
+          // stale edit (for example, the item was deleted on another device).
+          const existing = await ref.once('value');
+          if (existing.val() == null) {
+            await localStore('outbox', 'readwrite', store => store.delete(op.id));
+            console.warn('Discarded stale FreshList edit for a missing item:', op.itemId);
+            continue;
+          }
           const result = await ref.transaction(current => current ? { ...current, ...op.patch } : undefined);
-          if (!result.committed) throw new Error('Item update was not committed (the item may no longer exist on the server)');
+          if (!result.committed) throw new Error('Item update was not committed; retrying in order');
         } else if (op.type === 'remove') {
           await ref.remove();
         } else {
           await localStore('outbox', 'readwrite', store => store.delete(op.id));
           continue;
         }
-        // Keep the operation as an overlay until the server confirms the exact
-        // value. This closes the gap between write acknowledgement and listeners.
+
+        // Do not let a later operation overtake this one until Firebase
+        // confirms the resulting value.
         op.syncedAt = Date.now();
         await localStore('outbox', 'readwrite', store => store.put(op));
         const confirmed = await ref.once('value');
-        if (remoteMatchesOp(op, confirmed.val())) {
-          await localStore('outbox', 'readwrite', store => store.delete(op.id));
+        if (!remoteMatchesOp(op, confirmed.val())) {
+          throw new Error('Firebase write is awaiting server confirmation');
         }
+        await localStore('outbox', 'readwrite', store => store.delete(op.id));
         lastSyncError = '';
         syncRetryDelay = 2000;
       } catch (e) {
@@ -771,9 +797,16 @@ async function flushOutbox() {
   } finally {
     flushingOutbox = false;
   }
-  await cacheCurrentList();
-  updateSyncStatus();
-  if (failed) scheduleSyncRetry();
+  if (listId === activeListId) {
+    await cacheCurrentList();
+    updateSyncStatus();
+  }
+  if (failed) {
+    scheduleSyncRetry();
+  } else if (listId === activeListId && (await allQueuedOps(activeListId)).length) {
+    // Catch operations enqueued while this flush was already running.
+    setTimeout(() => flushOutbox(), 0);
+  }
 }
 function updateSyncStatus() {
   const el = document.getElementById('syncStatus');
