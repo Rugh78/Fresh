@@ -35,13 +35,13 @@ test('legacy timestamp-only operations are migrated before newly enqueued work',
   assert.deepEqual(Array.from(result.additions, op => op.sequence), [3, 4]);
 });
 
-test('existing sequence numbers remain stable and additions always follow them', () => {
+test('existing queue order is normalized and additions always follow it', () => {
   const result = context.assignQueueSequences([
     { id: 'one', sequence: 4, createdAt: 1 },
     { id: 'two', sequence: 7, createdAt: 2 }
   ], [{ id: 'three', createdAt: 3 }]);
-  assert.deepEqual(Array.from(result.existing, op => op.sequence), [4, 7]);
-  assert.equal(result.additions[0].sequence, 8);
+  assert.deepEqual(Array.from(result.existing, op => op.sequence), [1, 2]);
+  assert.equal(result.additions[0].sequence, 3);
 });
 
 test('board creation, rename, delete, reorder, templates and AI recategorization use the durable queue', () => {
