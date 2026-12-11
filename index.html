@@ -735,36 +735,22 @@ async function flushOutbox() {
   updateSyncStatus();
   let failed = false;
   try {
-    // Read the complete queue, including writes acknowledged by Firebase but
-    // not yet observed in a confirming server snapshot. Preserve FIFO order.
+    // Process a stable FIFO snapshot. Firebase write promises resolve only
+    // when the server has acknowledged the write; no immediate read-back is
+    // needed (and a read-back can still reflect a stale/local snapshot).
     const ops = await allQueuedOps(activeListId);
     for (const op of ops) {
       const ref = db.ref(`lists/${op.listId}/boards/${op.boardId}/items/${op.itemId}`);
       try {
-        // A previous attempt may have completed its write but missed the
-        // confirming snapshot. Verify it before allowing a later op through.
-        if (op.syncedAt) {
-          const existing = await ref.once('value');
-          if (remoteMatchesOp(op, existing.val())) {
-            await localStore('outbox', 'readwrite', store => store.delete(op.id));
-            continue;
-          }
-        }
-
         if (op.type === 'set') {
           await ref.set(op.item);
         } else if (op.type === 'update') {
-          // A preceding queued "set" for this item has already been processed
-          // because the outbox is FIFO. If the item is still absent, this is a
-          // stale edit (for example, the item was deleted on another device).
-          const existing = await ref.once('value');
-          if (existing.val() == null) {
+          const result = await ref.transaction(current => current ? { ...current, ...op.patch } : undefined);
+          if (!result.committed) {
+            // The item was deleted remotely; this queued edit is obsolete.
             await localStore('outbox', 'readwrite', store => store.delete(op.id));
-            console.warn('Discarded stale FreshList edit for a missing item:', op.itemId);
             continue;
           }
-          const result = await ref.transaction(current => current ? { ...current, ...op.patch } : undefined);
-          if (!result.committed) throw new Error('Item update was not committed; retrying in order');
         } else if (op.type === 'remove') {
           await ref.remove();
         } else {
@@ -772,14 +758,9 @@ async function flushOutbox() {
           continue;
         }
 
-        // Do not let a later operation overtake this one until Firebase
-        // confirms the resulting value.
-        op.syncedAt = Date.now();
-        await localStore('outbox', 'readwrite', store => store.put(op));
-        const confirmed = await ref.once('value');
-        if (!remoteMatchesOp(op, confirmed.val())) {
-          throw new Error('Firebase write is awaiting server confirmation');
-        }
+        // Awaiting set/update/remove above is the server acknowledgement.
+        // Delete only this acknowledged operation; leave all later operations
+        // untouched if any write fails.
         await localStore('outbox', 'readwrite', store => store.delete(op.id));
         lastSyncError = '';
         syncRetryDelay = 2000;
@@ -804,7 +785,7 @@ async function flushOutbox() {
   if (failed) {
     scheduleSyncRetry();
   } else if (listId === activeListId && (await allQueuedOps(activeListId)).length) {
-    // Catch operations enqueued while this flush was already running.
+    // Catch operations added while this flush was already running.
     setTimeout(() => flushOutbox(), 0);
   }
 }
