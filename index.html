@@ -672,14 +672,12 @@ async function restoreCachedList(id) {
 }
 function assignQueueSequences(existing, additions) {
   const ordered = [...existing].sort((a,b) =>
+    a.createdAt - b.createdAt ||
     (a.sequence ?? Number.MAX_SAFE_INTEGER) - (b.sequence ?? Number.MAX_SAFE_INTEGER) ||
-    a.createdAt - b.createdAt || String(a.id).localeCompare(String(b.id))
+    String(a.id).localeCompare(String(b.id))
   );
   let sequence = 0;
-  ordered.forEach(op => {
-    if (!Number.isSafeInteger(op.sequence)) op.sequence = ++sequence;
-    else sequence = Math.max(sequence, op.sequence);
-  });
+  ordered.forEach(op => { op.sequence = ++sequence; });
   return {
     existing: ordered,
     additions: additions.map((source, index) => ({
