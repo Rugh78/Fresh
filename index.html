@@ -670,17 +670,56 @@ async function restoreCachedList(id) {
     return true;
   } catch (e) { console.warn('Could not restore local list:', e); return false; }
 }
-async function enqueueItemOp(op) {
-  op.id = op.id || (crypto.randomUUID ? crypto.randomUUID() : 'op-' + Date.now() + '-' + Math.random().toString(36).slice(2));
-  op.createdAt = Date.now();
-  await localStore('outbox', 'readwrite', store => store.put(op));
+function assignQueueSequences(existing, additions) {
+  const ordered = [...existing].sort((a,b) =>
+    a.createdAt - b.createdAt ||
+    (a.sequence ?? Number.MAX_SAFE_INTEGER) - (b.sequence ?? Number.MAX_SAFE_INTEGER) ||
+    String(a.id).localeCompare(String(b.id))
+  );
+  let sequence = 0;
+  ordered.forEach(op => { op.sequence = ++sequence; });
+  return {
+    existing: ordered,
+    additions: additions.map((source, index) => ({
+      ...source,
+      id: source.id || (crypto.randomUUID ? crypto.randomUUID() : 'op-' + Date.now() + '-' + index + '-' + Math.random().toString(36).slice(2)),
+      createdAt: Date.now(),
+      sequence: ++sequence
+    }))
+  };
+}
+async function enqueueItemOp(op) { return enqueueItemOps([op]); }
+async function enqueueItemOps(ops) {
+  if (!ops || !ops.length) return;
+  const database = await openLocalDB();
+  await new Promise((resolve, reject) => {
+    const tx = database.transaction('outbox', 'readwrite');
+    const store = tx.objectStore('outbox');
+    const request = store.getAll();
+    request.onsuccess = () => {
+      try {
+        const queued = request.result || [];
+        const listKey = ops[0].listId;
+        const sequenceResult = assignQueueSequences(queued.filter(op => op.listId === listKey), ops);
+        sequenceResult.existing.forEach(op => store.put(op));
+        sequenceResult.additions.forEach(op => store.put(op));
+      } catch (error) { tx.abort(); reject(error); }
+    };
+    request.onerror = () => { tx.abort(); reject(request.error || new Error('Could not read sync queue')); };
+    tx.oncomplete = resolve;
+    tx.onerror = () => reject(tx.error || new Error('Could not commit sync queue'));
+    tx.onabort = () => reject(tx.error || new Error('Sync queue transaction aborted'));
+  });
   await cacheCurrentList();
   updateSyncStatus();
   flushOutbox();
 }
 async function allQueuedOps(id) {
   const all = await localStore('outbox', 'readonly', store => store.getAll());
-  return (all || []).filter(op => op.listId === id).sort((a,b) => a.createdAt - b.createdAt);
+  return (all || []).filter(op => op.listId === id).sort((a,b) =>
+    (a.sequence ?? Number.MAX_SAFE_INTEGER) - (b.sequence ?? Number.MAX_SAFE_INTEGER) ||
+    a.createdAt - b.createdAt || String(a.id).localeCompare(String(b.id))
+  );
 }
 async function pendingOps(id) {
   // Include acknowledged-but-not-yet-confirmed operations. Later operations
@@ -695,6 +734,35 @@ function remoteMatchesOp(op, remoteItem) {
     return Object.keys(op.patch || {}).every(key => remoteItem[key] === op.patch[key]);
   }
   return false;
+}
+async function applyPendingToBoards(remoteBoards) {
+  const result = { ...(remoteBoards || {}) };
+  const ops = await allQueuedOps(listId);
+  for (const op of ops) {
+    if (!op.path || !op.path.startsWith('boards')) continue;
+    const relative = op.path.replace(/^boards\/?/, '');
+    if (op.type === 'path-set' && relative) {
+      result[relative] = op.value;
+    } else if (op.type === 'path-remove' && relative) {
+      delete result[relative];
+    } else if (op.type === 'path-update') {
+      if (!relative) {
+        Object.entries(op.value || {}).forEach(([key, value]) => {
+          const parts = key.split('/');
+          let target = result;
+          while (parts.length > 1) {
+            const part = parts.shift();
+            target[part] = { ...(target[part] || {}) };
+            target = target[part];
+          }
+          target[parts[0]] = value;
+        });
+      } else {
+        result[relative] = { ...(result[relative] || {}), ...(op.value || {}) };
+      }
+    }
+  }
+  return result;
 }
 async function applyPendingToItems(boardId, remoteItems) {
   const result = { ...(remoteItems || {}) };
@@ -740,22 +808,28 @@ async function flushOutbox() {
     // needed (and a read-back can still reflect a stale/local snapshot).
     const ops = await allQueuedOps(activeListId);
     for (const op of ops) {
-      const ref = db.ref(`lists/${op.listId}/boards/${op.boardId}/items/${op.itemId}`);
       try {
-        if (op.type === 'set') {
-          await ref.set(op.item);
-        } else if (op.type === 'update') {
-          const result = await ref.transaction(current => current ? { ...current, ...op.patch } : undefined);
-          if (!result.committed) {
-            // The item was deleted remotely; this queued edit is obsolete.
+        if (op.type === 'path-set' || op.type === 'path-update' || op.type === 'path-remove') {
+          const pathRef = db.ref(`lists/${op.listId}/${op.path}`);
+          if (op.type === 'path-set') await pathRef.set(op.value);
+          else if (op.type === 'path-update') await pathRef.update(op.value);
+          else await pathRef.remove();
+        } else {
+          const ref = db.ref(`lists/${op.listId}/boards/${op.boardId}/items/${op.itemId}`);
+          if (op.type === 'set') {
+            await ref.set(op.item);
+          } else if (op.type === 'update') {
+            const result = await ref.transaction(current => current ? { ...current, ...op.patch } : undefined);
+            if (!result.committed) {
+              await localStore('outbox', 'readwrite', store => store.delete(op.id));
+              continue;
+            }
+          } else if (op.type === 'remove') {
+            await ref.remove();
+          } else {
             await localStore('outbox', 'readwrite', store => store.delete(op.id));
             continue;
           }
-        } else if (op.type === 'remove') {
-          await ref.remove();
-        } else {
-          await localStore('outbox', 'readwrite', store => store.delete(op.id));
-          continue;
         }
 
         // Awaiting set/update/remove above is the server acknowledgement.
@@ -784,8 +858,9 @@ async function flushOutbox() {
   }
   if (failed) {
     scheduleSyncRetry();
-  } else if (listId === activeListId && (await allQueuedOps(activeListId)).length) {
-    // Catch operations added while this flush was already running.
+  } else if (listId && (await allQueuedOps(listId)).length) {
+    // Catch operations added while this flush was running, including after
+    // the user switched to a different shared list.
     setTimeout(() => flushOutbox(), 0);
   }
 }
@@ -980,6 +1055,7 @@ function subscribeToList() {
   if (!listId || !authReady || !navigator.onLine) { updateSyncStatus(); return; }
   if (dbUnsub) { dbUnsub(); dbUnsub = null; }
   boardsRef = db.ref(`lists/${listId}/boards`);
+  const activeListIdForBoardSnapshot = listId;
   boardsHandler = async snap => {
     const val = snap.val();
     if (!val) {
@@ -990,7 +1066,11 @@ function subscribeToList() {
       }
       return; // seeding triggers this handler again
     }
-    boards = val;
+    const mergedBoards = await applyPendingToBoards(val);
+    // A newer Firebase snapshot must not overwrite optimistic board changes
+    // while their durable outbox operations are still pending.
+    if (listId !== activeListIdForBoardSnapshot) return;
+    boards = mergedBoards;
     await cacheCurrentList();
     const ids = boardOrderIds();
     if (!currentBoardId || !boards[currentBoardId]) {
@@ -1110,7 +1190,7 @@ async function moveBoard(id, dir) {
   const updates = {};
   updates[`${id}/order`] = swapIdx;
   updates[`${otherId}/order`] = idx;
-  await db.ref(`lists/${listId}/boards`).update(updates);
+  await enqueueItemOps([{ listId, type: 'path-update', path: 'boards', value: updates }]);
 }
 
 function updateInputUI() {
@@ -1147,12 +1227,15 @@ async function createNewBoard() {
   if (!name) return;
   const ids = boardOrderIds();
   const nextOrder = ids.length ? Math.max(...ids.map(id => boards[id].order || 0)) + 1 : 0;
-  const newId = db.ref(`lists/${listId}/boards`).push().key;
-  await db.ref(`lists/${listId}/boards/${newId}`).set({
-    name, type: newListType, order: nextOrder, createdAt: Date.now()
-  });
+  const targetListId = listId;
+  const newId = db.ref(`lists/${targetListId}/boards`).push().key;
+  const newBoard = { name, type: newListType, order: nextOrder, createdAt: Date.now() };
+  boards[newId] = newBoard;
+  itemsByBoard[newId] = {};
   currentBoardId = newId;
   localStorage.setItem('fl-board', newId);
+  renderTabs(); renderList();
+  await enqueueItemOps([{ listId: targetListId, type: 'path-set', path: `boards/${newId}`, value: newBoard }]);
   closeNewList();
 }
 
@@ -1167,7 +1250,10 @@ function closeRenameList() { document.getElementById('renameListModal').classLis
 async function saveRenameList() {
   const name = document.getElementById('renameListInput').value.trim();
   if (!name || !currentBoardId) return;
-  await db.ref(`lists/${listId}/boards/${currentBoardId}`).update({ name });
+  const targetListId = listId, targetBoardId = currentBoardId;
+  boards[targetBoardId] = { ...boards[targetBoardId], name };
+  renderTabs();
+  await enqueueItemOps([{ listId: targetListId, type: 'path-update', path: `boards/${targetBoardId}`, value: { name } }]);
   closeRenameList();
 }
 
@@ -1258,7 +1344,9 @@ async function addItems() {
     itemList.forEach(item => { additions[db.ref(`lists/${targetListId}/boards/${targetBoardId}/items`).push().key] = item; });
     itemsByBoard[targetBoardId] = { ...(itemsByBoard[targetBoardId] || {}), ...additions };
     if (listId === targetListId && currentBoardId === targetBoardId) { renderTabs(); renderList(); }
-    for (const [itemId, item] of Object.entries(additions)) await enqueueItemOp({ listId: targetListId, boardId: targetBoardId, type: 'set', itemId, item });
+    await enqueueItemOps(Object.entries(additions).map(([itemId, item]) => ({
+      listId: targetListId, boardId: targetBoardId, type: 'set', itemId, item
+    })));
     if (listId === targetListId && currentBoardId === targetBoardId) {
       if (input.value.trim() === rawValue) input.value = '';
       input.focus();
@@ -1434,10 +1522,13 @@ async function clearList() {
   if (voiceSession || document.getElementById('addBtn').disabled) return;
   const b = curBoard(); if (!b) return;
   if (!confirm(`Clear the entire "${b.name}" list?`)) return;
+  const targetListId = listId, targetBoardId = currentBoardId;
   const ids = Object.keys(curItems());
-  itemsByBoard[currentBoardId] = {};
+  itemsByBoard[targetBoardId] = {};
   renderTabs(); renderList();
-  for (const itemId of ids) await enqueueItemOp({ listId, boardId: currentBoardId, type: 'remove', itemId });
+  await enqueueItemOps(ids.map(itemId => ({
+    listId: targetListId, boardId: targetBoardId, type: 'remove', itemId
+  })));
 }
 
 async function deleteBoard() {
@@ -1449,11 +1540,15 @@ async function deleteBoard() {
     return;
   }
   if (!confirm(`Delete "${b.name}" and all its items? This can't be undone.`)) return;
+  const targetListId = listId;
   const deletedId = currentBoardId;
   const remaining = ids.filter(id => id !== deletedId);
   currentBoardId = remaining[0];
   localStorage.setItem('fl-board', currentBoardId);
-  await db.ref(`lists/${listId}/boards/${deletedId}`).remove();
+  delete boards[deletedId];
+  delete itemsByBoard[deletedId];
+  renderTabs(); renderList();
+  await enqueueItemOps([{ listId: targetListId, type: 'path-remove', path: `boards/${deletedId}` }]);
 }
 
 function adj(id, d) {
@@ -1532,6 +1627,8 @@ async function recategorizeOther() {
   const icon = document.getElementById('reCatIcon');
   const cfg = curCfg();
   const board = curBoard();
+  const targetListId = listId;
+  const targetBoardId = currentBoardId;
 
   const otherItems = Object.entries(curItems())
     .filter(([id, val]) => !cfg.cats.includes(val.category) && !val.checked)
@@ -1570,11 +1667,9 @@ async function recategorizeOther() {
       }
 
       if (matchedId) {
-        await db.ref(`lists/${listId}/boards/${currentBoardId}/items/${matchedId}`).update({
-          category: newItem.category,
-          emoji: newItem.emoji,
-          name: newItem.name
-        });
+        const patch = { category: newItem.category, emoji: newItem.emoji, name: newItem.name };
+        itemsByBoard[targetBoardId][matchedId] = { ...itemsByBoard[targetBoardId][matchedId], ...patch };
+        await enqueueItemOp({ listId: targetListId, boardId: targetBoardId, type: 'update', itemId: matchedId, patch });
       }
     }
   } catch (e) {
@@ -1649,11 +1744,21 @@ function openTemplates() {
 function closeTemplates() { document.getElementById('tplListModal').classList.remove('open'); }
 async function loadTemplate(i) {
   const t = templates[i];
-  if (!currentBoardId) return;
-  await db.ref(`lists/${listId}/boards/${currentBoardId}/items`).remove();
-  for (const item of t.items) {
-      await db.ref(`lists/${listId}/boards/${currentBoardId}/items`).push({...item});
-  }
+  if (!t || !currentBoardId) return;
+  const targetListId = listId, targetBoardId = currentBoardId;
+  const previousIds = Object.keys(itemsByBoard[targetBoardId] || {});
+  const additions = {};
+  t.items.forEach(item => {
+    additions[db.ref(`lists/${targetListId}/boards/${targetBoardId}/items`).push().key] = { ...item };
+  });
+  itemsByBoard[targetBoardId] = additions;
+  renderTabs(); renderList();
+  const ops = previousIds.map(itemId => ({
+    listId: targetListId, boardId: targetBoardId, type: 'remove', itemId
+  })).concat(Object.entries(additions).map(([itemId, item]) => ({
+    listId: targetListId, boardId: targetBoardId, type: 'set', itemId, item
+  })));
+  await enqueueItemOps(ops);
   closeTemplates();
 }
 function delTemplate(i) {

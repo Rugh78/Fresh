@@ -33,14 +33,21 @@ function setup() {
       return elements[id] ||= { value: '', disabled: false, style: {}, classList: { toggle() {} }, setAttribute() {}, focus() {} };
     } },
     listId: 'HOUSE', currentBoardId: 'grocery',
+    itemsByBoard: { grocery: {} },
+    renderTabs() {}, renderList() {},
     curBoard: () => ({ type: 'grocery' }),
     curCfg: () => ({ addBtnLabel: '+ Add Items', cats: ['Other'] }), fallbackCategory: () => 'Other',
     getLocalISODate: () => '2026-11-19',
     fetch: async url => ({ ok: true, json: async () => url === '/api/transcribe'
       ? { text: 'חלב, bread, huevos' }
       : { items: ['Milk', 'Bread', 'Eggs'].map(name => ({ name, quantity: 1, unit: '', category: 'Other', emoji: '📦' })) } }),
-    db: { ref: path => ({ push: () => ({ key: String(++key) }), update: async data => { writes.push({ path, data }); } }) }
+    db: { ref: path => ({ push: () => ({ key: String(++key) }) }) }
   });
+  context.enqueueItemOps = async ops => {
+    const data = {};
+    ops.forEach(op => { if (op.type === 'set') data[op.itemId] = op.item; });
+    writes.push({ path: `lists/${ops[0].listId}/boards/${ops[0].boardId}/items`, data, ops });
+  };
   vm.runInContext(voice + '\n' + addItems, context);
   return { context, elements, writes, get recorder() { return recorder; }, get stopped() { return stopped; }, wait: () => pending };
 }
@@ -109,7 +116,7 @@ test('a save failure retains the transcript and does not retry with duplicates',
   const s = setup();
   s.context.document.getElementById('itemInput').value = 'Milk, Bread';
   let attempts = 0;
-  s.context.db.ref = () => ({ push: () => ({ key: 'item' }), update: async () => { attempts++; throw new Error('Denied'); } });
+  s.context.enqueueItemOps = async () => { attempts++; throw new Error('Denied'); };
   await s.context.addItems();
   assert.equal(attempts, 1);
   assert.equal(s.elements.itemInput.value, 'Milk, Bread');
@@ -128,18 +135,27 @@ test('adding while switching boards saves only to the original board', async () 
   assert.equal(s.writes[0].path, 'lists/HOUSE/boards/grocery/items');
 });
 
-test('quick clear respects confirmation and only removes the current list items', () => {
+test('quick clear respects confirmation and only removes the current list items', async () => {
   const s = setup();
-  const removals = [];
-  s.context.db.ref = path => ({ remove: () => removals.push(path) });
-  s.context.document.getElementById('addBtn');
-  vm.runInContext(html.slice(html.indexOf('function clearList() {'), html.indexOf('async function deleteBoard() {')), s.context);
+  const queued = [];
+  s.context.itemsByBoard = { grocery: { a: {}, b: {} } };
+  s.context.listId = 'HOUSE';
+  s.context.currentBoardId = 'grocery';
+  s.context.curItems = () => s.context.itemsByBoard.grocery;
+  s.context.curBoard = () => ({ name: 'Grocery' });
+  s.context.renderTabs = () => {};
+  s.context.renderList = () => {};
+  s.context.enqueueItemOps = async ops => queued.push(...ops);
+  s.context.voiceSession = null;
+  s.context.document.getElementById('addBtn').disabled = false;
+  vm.runInContext(html.slice(html.indexOf('async function clearList() {'), html.indexOf('async function deleteBoard() {')), s.context);
   s.context.confirm = () => false;
-  s.context.clearList();
-  assert.equal(removals.length, 0);
+  await s.context.clearList();
+  assert.equal(queued.length, 0);
   s.context.confirm = () => true;
-  s.context.clearList();
-  assert.deepEqual(removals, ['lists/HOUSE/boards/grocery/items']);
+  await s.context.clearList();
+  assert.deepEqual(queued.map(op => op.itemId), ['a', 'b']);
+  assert.ok(queued.every(op => op.type === 'remove'));
 });
 
 test('unsupported browsers show a useful error without attempting recording', async () => {
