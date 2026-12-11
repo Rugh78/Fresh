@@ -858,8 +858,9 @@ async function flushOutbox() {
   }
   if (failed) {
     scheduleSyncRetry();
-  } else if (listId === activeListId && (await allQueuedOps(activeListId)).length) {
-    // Catch operations added while this flush was already running.
+  } else if (listId && (await allQueuedOps(listId)).length) {
+    // Catch operations added while this flush was running, including after
+    // the user switched to a different shared list.
     setTimeout(() => flushOutbox(), 0);
   }
 }
@@ -1626,6 +1627,8 @@ async function recategorizeOther() {
   const icon = document.getElementById('reCatIcon');
   const cfg = curCfg();
   const board = curBoard();
+  const targetListId = listId;
+  const targetBoardId = currentBoardId;
 
   const otherItems = Object.entries(curItems())
     .filter(([id, val]) => !cfg.cats.includes(val.category) && !val.checked)
@@ -1665,8 +1668,8 @@ async function recategorizeOther() {
 
       if (matchedId) {
         const patch = { category: newItem.category, emoji: newItem.emoji, name: newItem.name };
-        itemsByBoard[currentBoardId][matchedId] = { ...itemsByBoard[currentBoardId][matchedId], ...patch };
-        await enqueueItemOp({ listId, boardId: currentBoardId, type: 'update', itemId: matchedId, patch });
+        itemsByBoard[targetBoardId][matchedId] = { ...itemsByBoard[targetBoardId][matchedId], ...patch };
+        await enqueueItemOp({ listId: targetListId, boardId: targetBoardId, type: 'update', itemId: matchedId, patch });
       }
     }
   } catch (e) {
