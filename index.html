@@ -731,6 +731,35 @@ function remoteMatchesOp(op, remoteItem) {
   }
   return false;
 }
+async function applyPendingToBoards(remoteBoards) {
+  const result = { ...(remoteBoards || {}) };
+  const ops = await allQueuedOps(listId);
+  for (const op of ops) {
+    if (!op.path || !op.path.startsWith('boards')) continue;
+    const relative = op.path.replace(/^boards\/?/, '');
+    if (op.type === 'path-set' && relative) {
+      result[relative] = op.value;
+    } else if (op.type === 'path-remove' && relative) {
+      delete result[relative];
+    } else if (op.type === 'path-update') {
+      if (!relative) {
+        Object.entries(op.value || {}).forEach(([key, value]) => {
+          const parts = key.split('/');
+          let target = result;
+          while (parts.length > 1) {
+            const part = parts.shift();
+            target[part] = { ...(target[part] || {}) };
+            target = target[part];
+          }
+          target[parts[0]] = value;
+        });
+      } else {
+        result[relative] = { ...(result[relative] || {}), ...(op.value || {}) };
+      }
+    }
+  }
+  return result;
+}
 async function applyPendingToItems(boardId, remoteItems) {
   const result = { ...(remoteItems || {}) };
   const ops = await allQueuedOps(listId);
@@ -1021,6 +1050,7 @@ function subscribeToList() {
   if (!listId || !authReady || !navigator.onLine) { updateSyncStatus(); return; }
   if (dbUnsub) { dbUnsub(); dbUnsub = null; }
   boardsRef = db.ref(`lists/${listId}/boards`);
+  const activeListIdForBoardSnapshot = listId;
   boardsHandler = async snap => {
     const val = snap.val();
     if (!val) {
@@ -1031,7 +1061,11 @@ function subscribeToList() {
       }
       return; // seeding triggers this handler again
     }
-    boards = val;
+    const mergedBoards = await applyPendingToBoards(val);
+    // A newer Firebase snapshot must not overwrite optimistic board changes
+    // while their durable outbox operations are still pending.
+    if (listId !== activeListIdForBoardSnapshot) return;
+    boards = mergedBoards;
     await cacheCurrentList();
     const ids = boardOrderIds();
     if (!currentBoardId || !boards[currentBoardId]) {
