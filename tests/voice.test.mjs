@@ -33,6 +33,8 @@ function setup() {
       return elements[id] ||= { value: '', disabled: false, style: {}, classList: { toggle() {} }, setAttribute() {}, focus() {} };
     } },
     listId: 'HOUSE', currentBoardId: 'grocery',
+    itemsByBoard: { grocery: {} },
+    renderTabs() {}, renderList() {},
     curBoard: () => ({ type: 'grocery' }),
     curCfg: () => ({ addBtnLabel: '+ Add Items', cats: ['Other'] }), fallbackCategory: () => 'Other',
     getLocalISODate: () => '2026-11-19',
